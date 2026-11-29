@@ -1,0 +1,8 @@
+#    Hostname of the relay.
+discordlt.host (Relay host) string localhost
+
+#    Port the relay listens on.
+discordlt.port (Relay port) int 8080 1 65535
+
+#    Color of chat messages from Discord, as #rrggbb.
+discordlt.text_color (Discord message color) string #ffffff

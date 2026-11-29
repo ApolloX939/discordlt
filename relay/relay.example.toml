@@ -1,0 +1,27 @@
+# Copy to relay.toml. Put the bot token in relay.local.toml:
+#   [bot]
+#   token = "..."
+# Channel IDs are strings, so keep the quotes.
+
+[bot]
+command_prefix = "!"
+
+[relay]
+# "127.0.0.1" when the relay shares a machine with Luanti. Use "0.0.0.0" only
+# on a private network (such as a Docker network): there is no authentication.
+host = "127.0.0.1"
+port = 8080
+channel_id = "123456789012345678"
+# Other channels where commands work. Chat there is not relayed.
+command_channel_ids = []
+allow_logins = false
+clean_invites = true
+use_nicknames = true
+send_every_3s = false
+
+# Optional: forward debug.txt entries to a channel.
+# [log]
+# channel_id = "123456789012345678"
+# file = "/logs/debug.txt"
+# levels = ["ERROR", "WARNING"]   # ["*"] forwards everything
+# exclude = ['ACTION\[Server\]: CHAT:']

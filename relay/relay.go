@@ -1,0 +1,313 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// The mod polls every 0.2s, so a silence this long means it is gone.
+	serverTimeout = time.Second
+	messageLimit  = 2000
+	batchInterval = 3 * time.Second
+	maxBody       = 1 << 20
+)
+
+// Chat is what the relay needs from Discord.
+type Chat interface {
+	// Send posts text without pinging anyone.
+	Send(channelID, text string) error
+	SendDM(userID, text string) error
+	// Notify posts text that pings userID only. A non-zero ttl deletes it later.
+	Notify(channelID, userID, text string, ttl time.Duration) error
+	Delete(channelID, messageID string) error
+}
+
+// GameMessage is a Discord chat line on its way into the game.
+type GameMessage struct {
+	Author  string `json:"author"`
+	Content string `json:"content"`
+	Account string `json:"account,omitempty"`
+}
+
+// GameCommand is a chat command to run as a logged-in player.
+type GameCommand struct {
+	Name    string `json:"name"`
+	Command string `json:"command"`
+	Params  string `json:"params"`
+	Context string `json:"context,omitempty"`
+}
+
+// LoginRequest asks the mod to check a password.
+type LoginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	UserID   string `json:"user_id"`
+}
+
+// LeakRequest asks the mod to reset a password that was posted publicly.
+type LeakRequest struct {
+	LeakID      string `json:"leak_id"`
+	Username    string `json:"username"`
+	Password    string `json:"password"`
+	NewPassword string `json:"new_password"`
+}
+
+// Poll is the reply to the mod: everything queued since its last request.
+type Poll struct {
+	Messages []GameMessage  `json:"messages,omitempty"`
+	Commands []GameCommand  `json:"commands,omitempty"`
+	Logins   []LoginRequest `json:"logins,omitempty"`
+	Leaks    []LeakRequest  `json:"leaks,omitempty"`
+}
+
+type modRequest struct {
+	Type     string `json:"type"`
+	Content  string `json:"content"`
+	Context  string `json:"context"`
+	UserID   string `json:"user_id"`
+	Username string `json:"username"`
+	Success  bool   `json:"success"`
+	LeakID   string `json:"leak_id"`
+	Changed  bool   `json:"changed"`
+}
+
+type pendingLeak struct {
+	username, password, userID, channelID string
+}
+
+// Relay holds the state shared by the HTTP endpoint and the Discord bot.
+type Relay struct {
+	cfg  Config
+	chat Chat
+	now  func() time.Time
+	// urgent runs work that must not wait behind the outbox.
+	urgent func(func())
+	outbox chan func()
+
+	mu            sync.Mutex
+	lastPoll      time.Time
+	queued        Poll
+	batch         []string
+	authenticated map[string]string // Discord user ID -> game account
+	leaks         map[string]pendingLeak
+}
+
+// NewRelay creates a relay. Call Run to deliver messages to Discord.
+func NewRelay(cfg Config, chat Chat) *Relay {
+	return &Relay{
+		cfg:           cfg,
+		chat:          chat,
+		now:           time.Now,
+		urgent:        func(f func()) { go f() },
+		outbox:        make(chan func(), 1000),
+		authenticated: map[string]string{},
+		leaks:         map[string]pendingLeak{},
+	}
+}
+
+// Run delivers queued Discord messages in order until ctx is done.
+func (r *Relay) Run(ctx context.Context) {
+	ticker := time.NewTicker(batchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case f := <-r.outbox:
+			f()
+		case <-ticker.C:
+			r.flushBatch()
+		}
+	}
+}
+
+func (r *Relay) enqueue(f func()) {
+	select {
+	case r.outbox <- f:
+	default:
+		log.Print("Discord outbox is full, dropping a message")
+	}
+}
+
+func (r *Relay) send(channelID, text string) {
+	r.enqueue(func() { logError("send", r.chat.Send(channelID, text)) })
+}
+
+func logError(action string, err error) {
+	if err != nil {
+		log.Printf("%s failed: %v", action, err)
+	}
+}
+
+// serverUp must be called with r.mu held.
+func (r *Relay) serverUp() bool {
+	return r.now().Sub(r.lastPoll) <= serverTimeout
+}
+
+// truncate limits s to a number of characters, as Discord counts them.
+func truncate(s string, limit int) string {
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit])
+}
+
+// takeBatch removes as many queued lines as fit into one Discord message.
+func (r *Relay) takeBatch() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var lines []string
+	length := 0
+	for len(r.batch) > 0 {
+		next := len([]rune(r.batch[0]))
+		if len(lines) > 0 {
+			next++ // newline
+			if length+next > messageLimit {
+				break
+			}
+		}
+		length += next
+		lines = append(lines, r.batch[0])
+		r.batch = r.batch[1:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (r *Relay) flushBatch() {
+	if text := r.takeBatch(); text != "" {
+		logError("send", r.chat.Send(r.cfg.Relay.ChannelID, text))
+	}
+}
+
+// ServeHTTP is the endpoint the mod talks to. It has no authentication, so it
+// must only be reachable by the game server.
+func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if req.URL.Path != "/" {
+		http.NotFound(w, req)
+		return
+	}
+	if req.Method != http.MethodGet && req.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, maxBody))
+	if err != nil {
+		http.Error(w, "cannot read body", http.StatusBadRequest)
+		return
+	}
+	var data modRequest
+	// An empty body (bare GET, probe) is a plain poll.
+	if len(strings.TrimSpace(string(body))) > 0 {
+		if err := json.Unmarshal(body, &data); err != nil {
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+	}
+
+	r.mu.Lock()
+	r.lastPoll = r.now()
+	r.mu.Unlock()
+
+	switch data.Type {
+	case "DISCORD-RELAY-MESSAGE":
+		r.fromGame(data.Content, data.Context)
+		// Return at once so the queued data is left for the next poll.
+		_, err := io.WriteString(w, "Acknowledged")
+		logError("reply to the mod", err)
+		return
+	case "DISCORD_LOGIN_RESULT":
+		r.loginResult(data.UserID, data.Username, data.Success)
+	case "DISCORD_LEAK_RESULT":
+		r.leakResult(data.LeakID, data.Changed)
+	}
+
+	r.mu.Lock()
+	reply := r.queued
+	r.queued = Poll{}
+	r.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	logError("reply to the mod", json.NewEncoder(w).Encode(reply))
+}
+
+func (r *Relay) fromGame(content, channelID string) {
+	content = truncate(content, messageLimit)
+	if content == "" {
+		return
+	}
+	if channelID != "" {
+		if snowflakeRe.MatchString(channelID) {
+			r.send(channelID, content)
+		}
+		return
+	}
+	if !r.cfg.Relay.SendEvery3s {
+		r.send(r.cfg.Relay.ChannelID, content)
+		return
+	}
+	r.mu.Lock()
+	r.batch = append(r.batch, content)
+	r.mu.Unlock()
+}
+
+func (r *Relay) loginResult(userID, username string, success bool) {
+	if !snowflakeRe.MatchString(userID) {
+		return
+	}
+	text := "Login failed."
+	if success {
+		r.mu.Lock()
+		r.authenticated[userID] = username
+		r.mu.Unlock()
+		text = "Login successful."
+	}
+	r.enqueue(func() { logError("DM", r.chat.SendDM(userID, text)) })
+}
+
+// leakResult tells the user what happened to a password they posted publicly.
+func (r *Relay) leakResult(leakID string, changed bool) {
+	r.mu.Lock()
+	leak, ok := r.leaks[leakID]
+	delete(r.leaks, leakID)
+	if ok && changed {
+		// Anyone who logged in on Discord with the leaked password is out.
+		for userID, name := range r.authenticated {
+			if name == leak.username {
+				delete(r.authenticated, userID)
+			}
+		}
+	}
+	r.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	text := "The password you posted for `" + leak.username + "` was not correct, " +
+		"so nothing was changed. Please only use `login` here in DMs."
+	if changed {
+		text = "You posted the password for `" + leak.username + "` in a public " +
+			"channel, so it has been changed to:\n```\n" + leak.password + "\n```" +
+			"Use it to log in, then pick a new one from the pause menu " +
+			"(Change Password). To use commands here, `login` again in this DM."
+	}
+	r.enqueue(func() {
+		if err := r.chat.SendDM(leak.userID, text); err == nil {
+			return
+		}
+		log.Printf("Could not DM user ID %s about the leaked password for %q (changed: %t)",
+			leak.userID, leak.username, changed)
+		if changed {
+			logError("send", r.chat.Notify(leak.channelID, leak.userID,
+				"The password for `"+leak.username+"` was reset, but I could not DM "+
+					"you the new one. Allow DMs from server members, or ask an admin "+
+					"to set a new one.", 0))
+		}
+	})
+}
