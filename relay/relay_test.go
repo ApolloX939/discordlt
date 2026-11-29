@@ -165,7 +165,7 @@ func TestCmd(t *testing.T) {
 	r.HandleMessage(message(otherChannel, "!cmd teleport 1, 2, 3"))
 	r.HandleMessage(message("999", "!cmd shutdown"))
 	p := poll(t, r)
-	want := GameCommand{"alex", "teleport", "1, 2, 3", otherChannel}
+	want := GameCommand{Name: "alex", Command: "teleport", Params: "1, 2, 3", Context: otherChannel}
 	if len(p.Commands) != 1 || p.Commands[0] != want {
 		t.Fatalf("got %+v", p.Commands)
 	}
@@ -270,7 +270,8 @@ func TestBatchingNeverStalls(t *testing.T) {
 	post(t, r, `{"type":"DISCORD-RELAY-MESSAGE","content":"b"}`)
 	r.flushBatch()
 	r.flushBatch()
-	if len(chat.log) != 2 || len([]rune(chat.log[0].text)) != 2000 || chat.log[1].text != "a\nb" {
+	rest := strings.Repeat("é", 500) + "\na\nb"
+	if len(chat.log) != 2 || len([]rune(chat.log[0].text)) != 2000 || chat.log[1].text != rest {
 		t.Fatalf("got %d messages", len(chat.log))
 	}
 }
@@ -344,7 +345,7 @@ func TestMsgCommand(t *testing.T) {
 	r.HandleMessage(dm("!msg sam"))
 	r.HandleMessage(dm("!msg sam hello  there\nfriend"))
 	p := poll(t, r)
-	want := GameCommand{"alex", "msg", "sam hello  there friend", "300"}
+	want := GameCommand{Name: "alex", Command: "msg", Params: "sam hello  there friend", Context: "300"}
 	if len(p.Commands) != 1 || p.Commands[0] != want {
 		t.Fatalf("got %+v", p.Commands)
 	}
@@ -371,5 +372,119 @@ func TestPrivateMessageFromGame(t *testing.T) {
 	post(t, r, send)
 	if p := poll(t, r); len(p.Notices) != 1 || p.Notices[0].Name != "sam" {
 		t.Fatalf("got %+v", p.Notices)
+	}
+}
+
+// clock makes r's time adjustable and returns a function that advances it.
+func clock(r *Relay) func(time.Duration) {
+	now := r.now()
+	r.now = func() time.Time { return now }
+	return func(d time.Duration) { now = now.Add(d) }
+}
+
+func TestLoginAttemptsAreLimited(t *testing.T) {
+	r, chat := newTestRelay()
+	advance := clock(r)
+	poll(t, r)
+	for range loginAttempts + 3 {
+		r.HandleMessage(dm("!login alex guess"))
+	}
+	if p := poll(t, r); len(p.Logins) != loginAttempts {
+		t.Fatalf("%d logins queued", len(p.Logins))
+	}
+	if got := chat.log[len(chat.log)-1].text; got != tooManyAttempts {
+		t.Fatal(got)
+	}
+	// A public post is still deleted, but not checked.
+	chat.log = nil
+	r.HandleMessage(message(mainChannel, "!login alex guess"))
+	if p := poll(t, r); len(p.Leaks) != 0 {
+		t.Fatal("limit bypassed through a public post")
+	}
+	if chat.log[0].kind != "delete" {
+		t.Fatalf("got %+v", chat.log)
+	}
+	// Another user is unaffected, and the limit expires.
+	other := dm("!login sam guess")
+	other.AuthorID = "43"
+	r.HandleMessage(other)
+	advance(loginWindow)
+	r.HandleMessage(dm("!login alex guess"))
+	if p := poll(t, r); len(p.Logins) != 2 {
+		t.Fatalf("got %+v", p.Logins)
+	}
+}
+
+func TestPublicPasswordIsDeletedWhenLoginsAreOff(t *testing.T) {
+	r, chat := newTestRelay()
+	r.cfg.Relay.AllowLogins = false
+	poll(t, r)
+	r.HandleMessage(message(mainChannel, "!login alex secret"))
+	p := poll(t, r)
+	if len(p.Leaks)+len(p.Logins)+len(p.Messages) != 0 {
+		t.Fatalf("got %+v", p)
+	}
+	if len(chat.log) != 2 || chat.log[0].kind != "delete" || chat.log[1].kind != "notify" {
+		t.Fatalf("got %+v", chat.log)
+	}
+}
+
+func TestRevoke(t *testing.T) {
+	r, chat := newTestRelay()
+	poll(t, r)
+	login(t, r)
+	r.HandleMessage(dm("!cmd home"))
+	r.HandleMessage(dm("!status"))
+	p := Poll{}
+	body := post(t, r, `{"type":"DISCORD_REVOKE","username":"alex","reason":"password changed"}`)
+	if err := json.Unmarshal([]byte(body), &p); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Accounts) != 0 || len(p.Commands) != 1 || !p.Commands[0].Anonymous {
+		t.Fatalf("got %+v", p)
+	}
+	last := chat.log[len(chat.log)-1]
+	if last.kind != "dm" || !strings.HasSuffix(last.text, "password changed") {
+		t.Fatalf("got %+v", last)
+	}
+}
+
+func TestNewPasswordEndsEarlierSessions(t *testing.T) {
+	r, _ := newTestRelay()
+	login(t, r)
+	post(t, r, `{"type":"DISCORD_LOGIN_RESULT","user_id":"43","username":"alex",`+
+		`"success":true,"reset_sessions":true}`)
+	if len(r.authenticated) != 1 || r.authenticated["43"] != "alex" {
+		t.Fatalf("got %v", r.authenticated)
+	}
+}
+
+func TestLagKeepsChatAndOutagesDropIt(t *testing.T) {
+	r, _ := newTestRelay()
+	advance := clock(r)
+	poll(t, r)
+	advance(3 * time.Second)
+	r.HandleMessage(message(mainChannel, "during lag"))
+	if p := poll(t, r); len(p.Messages) != 1 {
+		t.Fatal("dropped during a short stall")
+	}
+	r.HandleMessage(message(mainChannel, "then the server died"))
+	r.HandleMessage(dm("!status"))
+	advance(time.Minute)
+	if p := poll(t, r); len(p.Messages)+len(p.Commands) != 0 {
+		t.Fatalf("stale work delivered: %+v", p)
+	}
+}
+
+func TestSplit(t *testing.T) {
+	got := split("aaa\nbbb\nccc", 7)
+	if fmt.Sprintf("%q", got) != `["aaa\nbbb" "ccc"]` {
+		t.Fatalf("got %q", got)
+	}
+	if got := split(strings.Repeat("x", 100), 10); len(got) != maxParts {
+		t.Fatalf("got %d parts", len(got))
+	}
+	if got := split("", 10); len(got) != 0 {
+		t.Fatalf("got %q", got)
 	}
 }

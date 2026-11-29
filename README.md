@@ -13,6 +13,7 @@ Based on [discordmt](https://github.com/archfan7411/discordmt) by
 - In-game `/msg` reaches players who are logged in from Discord
 - In-game `/time` shows the server time in UTC, and still sets the time of day
 - A password posted in a public channel is deleted and, if correct, reset
+  (with logins off, it is deleted but not checked)
 - Optional forwarding of `debug.txt` entries to a channel
 - A [small API](API.md) for other mods
 
@@ -31,6 +32,16 @@ While someone is logged in with `!login`, a `/msg` to their account is sent to
 them as a Discord DM (and in game too if they are online). Anyone else gets the
 normal `/msg` behavior. `!msg <player> <message>` sends one from Discord, in DMs
 only.
+
+### Login security
+
+- Sessions end when the account's password changes or the account is banned
+  (checked on use and every 5 seconds), on `!logout`, and when the relay
+  restarts.
+- Bans from Luanti's ban list and from xban2 are honored. Other ban mods can use
+  `discordlt.register_ban_check` (see the [API](API.md)).
+- Each Discord user gets 5 password attempts per 10 minutes. The game logs
+  every attempt.
 
 ### `/time`
 

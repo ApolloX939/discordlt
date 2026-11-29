@@ -36,10 +36,43 @@ local irc_enabled = core.get_modpath("irc") ~= nil
 -- Accounts logged in from Discord, as last reported by the relay
 local discord_accounts = {}
 
+-- A fingerprint of the password each account logged in with. Kept in mod
+-- storage because the relay's sessions outlive a server restart.
+local storage = core.get_mod_storage()
+local SESSION_CHECK_INTERVAL = 5
+
+--- Functions returning true (or a reason) if `name` may not use Discord.
+discordlt.registered_ban_checks = {}
+
 --- Calls func(author, content, account) for each message from Discord.
 --- account is the game account the author logged in as, or nil.
 function discordlt.register_on_message(func)
     table.insert(discordlt.registered_on_messages, func)
+end
+
+--- Adds a ban check for mods with their own ban lists.
+function discordlt.register_ban_check(func)
+    table.insert(discordlt.registered_ban_checks, func)
+end
+
+discordlt.register_ban_check(function(name)
+    return core.get_ban_description(name) ~= ""
+end)
+
+-- xban2 only enforces its bans when a player joins, so ask it directly
+discordlt.register_ban_check(function(name)
+    local xban = rawget(_G, "xban")
+    local record = xban and xban.find_entry(name)
+    return record and record.banned
+end)
+
+local function is_banned(name)
+    for _, check in ipairs(discordlt.registered_ban_checks) do
+        if check(name) then
+            return true
+        end
+    end
+    return false
 end
 
 --- Other mods may override this to change how Discord chat looks.
@@ -76,7 +109,39 @@ function discordlt.send(message, id)
     })
 end
 
+local function password_entry(name)
+    local entry = core.get_auth_handler().get_auth(name)
+    return entry and entry.password
+end
+
+local function fingerprint(name)
+    local password = password_entry(name)
+    return password and core.sha1(password)
+end
+
+-- Ends the Discord sessions of an account that is banned, deleted or has had its
+-- password changed. Returns whether the account may still be used.
+local function check_session(name)
+    local reason
+    if is_banned(name) then
+        reason = "the account is banned."
+    elseif storage:get_string("session:" .. name) ~= fingerprint(name) then
+        reason = "the password changed. Use `login` again."
+    else
+        return true
+    end
+    discord_accounts[name] = nil
+    storage:set_string("session:" .. name, "")
+    post({ type = "DISCORD_REVOKE", username = name, reason = reason })
+    core.log("action", "[discordlt] Ended Discord sessions for " .. name
+        .. ": " .. reason)
+    return false
+end
+
 local function receive_message(message)
+    if message.account and not check_session(message.account) then
+        message.account = nil
+    end
     for _, func in ipairs(discordlt.registered_on_messages) do
         func(message.author, message.content, message.account)
     end
@@ -88,63 +153,99 @@ local function receive_message(message)
     core.log("action", "[discordlt] Message: " .. text)
 end
 
+-- Runs a command and returns what it would have told the player
+local function execute_command(name, command, params)
+    local lines = {}
+    local send_player = core.chat_send_player
+    function core.chat_send_player(player, message)
+        send_player(player, message)
+        if player == name then
+            lines[#lines + 1] = message
+        end
+    end
+    local ok, success, result = pcall(command.func, name, params)
+    core.chat_send_player = send_player
+
+    if not ok then
+        core.log("error", "[discordlt] Command failed: " .. tostring(success))
+        lines[#lines + 1] = "The command failed with an error."
+    elseif result then
+        lines[#lines + 1] = result
+    elseif success == false then
+        lines[#lines + 1] = "Invalid command usage."
+    end
+    return lines
+end
+
 -- Runs one command sent from Discord as the logged-in player
 local function run_command(request)
+    local name, params = request.name, request.params or ""
+    -- One message per command, so lines cannot arrive out of order
     local function reply(message)
         discordlt.send(message, request.context)
+    end
+
+    -- The relay's own !status needs no login
+    if request.anonymous then
+        if request.command ~= "status" then
+            return
+        end
+    elseif is_banned(name) then
+        check_session(name)
+        return reply("You cannot run commands because you are banned.")
+    elseif not check_session(name) then
+        return reply("You are no longer logged in.")
     end
 
     local command = core.registered_chatcommands[request.command]
     if not command then
         return reply(("Command not found: `%s`"):format(request.command))
     end
-    if core.get_ban_description(request.name) ~= "" then
-        return reply("You cannot run commands because you are banned.")
-    end
-    if not core.check_player_privs(request.name, command.privs or {}) then
+    if not core.check_player_privs(name, command.privs or {}) then
         return reply("Insufficient privileges.")
     end
     -- Mods that filter or block commands get a say, as for in-game commands
     for _, callback in ipairs(core.registered_on_chatcommands) do
-        if callback(request.name, request.command, request.params or "") == true then
+        if callback(name, request.command, params) == true then
             return
         end
     end
 
-    -- Forward whatever the command tells this player while it runs
-    local send_player = core.chat_send_player
-    function core.chat_send_player(name, message)
-        send_player(name, message)
-        if name == request.name then
-            reply(message)
+    local lines = execute_command(name, command, params)
+    if #lines > 0 then
+        -- Translate each line before joining them into one message
+        for i, line in ipairs(lines) do
+            lines[i] = core.get_translated_string("en", line)
         end
-    end
-    local ok, success, result = pcall(command.func, request.name, request.params or "")
-    core.chat_send_player = send_player
-
-    if not ok then
-        core.log("error", ("[discordlt] /%s failed: %s"):format(request.command,
-            tostring(success)))
-        reply("The command failed with an error.")
-    elseif result then
-        reply(result)
+        reply(table.concat(lines, "\n"))
     end
 end
 
 local function password_matches(name, password)
-    local entry = core.get_auth_handler().get_auth(name)
-    return entry ~= nil
-        and core.check_password_entry(name, entry.password, password)
+    local entry = password_entry(name)
+    return entry ~= nil and core.check_password_entry(name, entry, password)
 end
 
 local handle_response -- defined below; results can carry queued work too
 
 local function check_login(request)
+    local name = request.username
+    local success = password_matches(name, request.password)
+        and not is_banned(name)
+    local reset_sessions = false
+    if success then
+        local key, current = "session:" .. name, fingerprint(name)
+        reset_sessions = storage:get_string(key) ~= current
+        storage:set_string(key, current)
+    end
+    core.log("action", ("[discordlt] %s Discord login for %q (Discord user %s)")
+        :format(success and "Successful" or "Failed", name, request.user_id))
     post({
         type = "DISCORD_LOGIN_RESULT",
         user_id = request.user_id,
-        username = request.username,
-        success = password_matches(request.username, request.password),
+        username = name,
+        success = success,
+        reset_sessions = reset_sessions,
     }, handle_response)
 end
 
@@ -209,6 +310,18 @@ local function poll()
     end)
 end
 
+-- Notices bans and password changes even when nothing is sent
+local function check_sessions()
+    core.after(SESSION_CHECK_INTERVAL, check_sessions)
+    local names = {}
+    for name in pairs(discord_accounts) do
+        names[#names + 1] = name
+    end
+    for _, name in ipairs(names) do
+        check_session(name)
+    end
+end
+
 -- Also sends /msg to a recipient who is logged in from Discord. Anyone else is
 -- left to the original command, including its "not online" reply.
 local function relay_private_messages()
@@ -220,7 +333,7 @@ local function relay_private_messages()
     core.override_chatcommand("msg", {
         func = function(name, param)
             local to, message = param:match("^(%S+)%s(.+)$")
-            if not to or not discord_accounts[to] then
+            if not to or not discord_accounts[to] or not check_session(to) then
                 return original(name, param)
             end
             post({
@@ -284,12 +397,14 @@ end)
 core.after(0, function()
     discordlt.send("*** Server started!")
     poll()
+    check_sessions()
 end)
 
 -- Integration tests, only when the mtt test framework is enabled
 if core.get_modpath("mtt") and rawget(_G, "mtt") and mtt.enabled then
     assert(loadfile(core.get_modpath(core.get_current_modname()) .. "/mtt.lua"))({
         handle_response = handle_response,
+        check_sessions = check_sessions,
         set_transport = function(replacement)
             local previous = transport
             transport = replacement

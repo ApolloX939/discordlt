@@ -14,11 +14,17 @@ import (
 )
 
 const (
-	// The mod polls every 0.2s, so a silence this long means it is gone.
-	serverTimeout = time.Second
+	// The mod polls every 0.2s. The margin covers lag spikes; a silence longer
+	// than this means the server is gone.
+	serverTimeout = 5 * time.Second
 	messageLimit  = 2000
 	batchInterval = 3 * time.Second
 	maxBody       = 1 << 20
+	// Longer text from the game is split, up to this many Discord messages.
+	maxParts = 5
+	// Password guesses allowed per Discord user within the window.
+	loginAttempts = 5
+	loginWindow   = 10 * time.Minute
 )
 
 // Chat is what the relay needs from Discord.
@@ -44,6 +50,8 @@ type GameCommand struct {
 	Command string `json:"command"`
 	Params  string `json:"params"`
 	Context string `json:"context,omitempty"`
+	// Anonymous commands are the relay's own and need no login.
+	Anonymous bool `json:"anonymous,omitempty"`
 }
 
 // LoginRequest asks the mod to check a password.
@@ -89,6 +97,9 @@ type modRequest struct {
 	Success  bool   `json:"success"`
 	LeakID   string `json:"leak_id"`
 	Changed  bool   `json:"changed"`
+	Reason   string `json:"reason"`
+	// The password differs from the one earlier sessions logged in with.
+	ResetSessions bool `json:"reset_sessions"`
 }
 
 type pendingLeak struct {
@@ -110,6 +121,7 @@ type Relay struct {
 	batch         []string
 	authenticated map[string]string // Discord user ID -> game account
 	leaks         map[string]pendingLeak
+	attempts      map[string][]time.Time // Discord user ID -> recent guesses
 }
 
 // NewRelay creates a relay. Call Run to deliver messages to Discord.
@@ -122,6 +134,7 @@ func NewRelay(cfg Config, chat Chat) *Relay {
 		outbox:        make(chan func(), 1000),
 		authenticated: map[string]string{},
 		leaks:         map[string]pendingLeak{},
+		attempts:      map[string][]time.Time{},
 	}
 }
 
@@ -171,6 +184,45 @@ func truncate(s string, limit int) string {
 		return s
 	}
 	return string(runes[:limit])
+}
+
+// split breaks s into Discord-sized messages, preferably between lines.
+func split(s string, limit int) []string {
+	var parts []string
+	runes := []rune(s)
+	for len(runes) > limit && len(parts) < maxParts-1 {
+		cut, skip := limit, 0
+		for i := limit; i > 0; i-- {
+			if runes[i] == '\n' {
+				cut, skip = i, 1
+				break
+			}
+		}
+		parts = append(parts, string(runes[:cut]))
+		runes = runes[cut+skip:]
+	}
+	if len(runes) > 0 {
+		parts = append(parts, truncate(string(runes), limit))
+	}
+	return parts
+}
+
+// allowAttempt records a password guess and reports whether it may be checked.
+func (r *Relay) allowAttempt(userID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	recent := slices.DeleteFunc(r.attempts[userID], func(t time.Time) bool {
+		return now.Sub(t) >= loginWindow
+	})
+	allowed := len(recent) < loginAttempts
+	if allowed {
+		recent = append(recent, now)
+	} else {
+		log.Printf("Too many login attempts from Discord user ID %s", userID)
+	}
+	r.attempts[userID] = recent
+	return allowed
 }
 
 // takeBatch removes as many queued lines as fit into one Discord message.
@@ -226,6 +278,11 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	r.mu.Lock()
+	if !r.serverUp() {
+		// Chat and commands from before an outage are stale. Logins and leaks
+		// are meant to wait for the server.
+		r.queued.Messages, r.queued.Commands = nil, nil
+	}
 	r.lastPoll = r.now()
 	r.mu.Unlock()
 
@@ -242,7 +299,9 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		logError("reply to the mod", err)
 		return
 	case "DISCORD_LOGIN_RESULT":
-		r.loginResult(data.UserID, data.Username, data.Success)
+		r.loginResult(data.UserID, data.Username, data.Success, data.ResetSessions)
+	case "DISCORD_REVOKE":
+		r.revoke(data.Username, data.Reason)
 	case "DISCORD_LEAK_RESULT":
 		r.leakResult(data.LeakID, data.Changed)
 	}
@@ -257,23 +316,22 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Relay) fromGame(content, channelID string) {
-	content = truncate(content, messageLimit)
-	if content == "" {
-		return
-	}
+	target := r.cfg.Relay.ChannelID
 	if channelID != "" {
-		if snowflakeRe.MatchString(channelID) {
-			r.send(channelID, content)
+		if !snowflakeRe.MatchString(channelID) {
+			return
 		}
-		return
+		target = channelID
 	}
-	if !r.cfg.Relay.SendEvery3s {
-		r.send(r.cfg.Relay.ChannelID, content)
-		return
+	for _, part := range split(content, messageLimit) {
+		if channelID == "" && r.cfg.Relay.SendEvery3s {
+			r.mu.Lock()
+			r.batch = append(r.batch, part)
+			r.mu.Unlock()
+			continue
+		}
+		r.send(target, part)
 	}
-	r.mu.Lock()
-	r.batch = append(r.batch, content)
-	r.mu.Unlock()
 }
 
 // accounts must be called with r.mu held.
@@ -315,13 +373,43 @@ func (r *Relay) privateMessage(from, to, content string) {
 	})
 }
 
-func (r *Relay) loginResult(userID, username string, success bool) {
+// endSessions logs everyone out of an account and returns their user IDs.
+// It must be called with r.mu held.
+func (r *Relay) endSessions(username string) []string {
+	var users []string
+	for userID, account := range r.authenticated {
+		if account == username {
+			users = append(users, userID)
+			delete(r.authenticated, userID)
+		}
+	}
+	r.queued.Commands = slices.DeleteFunc(r.queued.Commands, func(c GameCommand) bool {
+		return !c.Anonymous && c.Name == username
+	})
+	return users
+}
+
+// revoke ends sessions the game no longer accepts.
+func (r *Relay) revoke(username, reason string) {
+	r.mu.Lock()
+	users := r.endSessions(username)
+	r.mu.Unlock()
+	text := "You have been logged out of `" + username + "`: " + reason
+	for _, userID := range users {
+		r.enqueue(func() { logError("DM", r.chat.SendDM(userID, text)) })
+	}
+}
+
+func (r *Relay) loginResult(userID, username string, success, resetSessions bool) {
 	if !snowflakeRe.MatchString(userID) {
 		return
 	}
 	text := "Login failed."
 	if success {
 		r.mu.Lock()
+		if resetSessions {
+			r.endSessions(username)
+		}
 		r.authenticated[userID] = username
 		r.mu.Unlock()
 		text = "Login successful."
@@ -336,11 +424,7 @@ func (r *Relay) leakResult(leakID string, changed bool) {
 	delete(r.leaks, leakID)
 	if ok && changed {
 		// Anyone who logged in on Discord with the leaked password is out.
-		for userID, name := range r.authenticated {
-			if name == leak.username {
-				delete(r.authenticated, userID)
-			}
-		}
+		r.endSessions(leak.username)
 	}
 	r.mu.Unlock()
 	if !ok {

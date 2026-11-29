@@ -26,3 +26,9 @@ Sends a message to all players without relaying it to Discord.
 ### `discordlt.format_chat_message(author, content)`
 
 Returns the in-game line for a Discord message. Override it to change the format.
+
+### `discordlt.register_ban_check(function(name))`
+
+Return a true value if `name` must not use Discord: no login, commands or
+relayed `/msg`, and existing sessions end. Luanti's ban list and xban2 are
+checked already; use this for other ban mods.

@@ -167,7 +167,10 @@ func (r *Relay) replyContext(m Incoming) string {
 	return m.ChannelID
 }
 
-const serverDown = "The server currently appears to be down."
+const (
+	serverDown      = "The server currently appears to be down."
+	tooManyAttempts = "Too many login attempts. Try again later."
+)
 
 func (r *Relay) cmdCommand(m Incoming, args string) {
 	command, params := cutWord(args)
@@ -232,23 +235,26 @@ func (r *Relay) statusCommand(m Incoming) {
 		return
 	}
 	r.queued.Commands = append(r.queued.Commands, GameCommand{
-		Name:    "discord_relay",
-		Command: "status",
-		Context: r.replyContext(m),
+		Name:      "discord_relay",
+		Command:   "status",
+		Context:   r.replyContext(m),
+		Anonymous: true,
 	})
 }
 
 func (r *Relay) loginCommand(m Incoming, args string) {
 	username, rest := cutWord(args)
 	password, _ := cutWord(rest)
-	if !r.cfg.Relay.AllowLogins {
-		return
-	}
+	// A posted password is removed even when logins are turned off.
 	if !m.IsDM {
 		r.publicLogin(m, username, password)
 		return
 	}
-	if username == "" {
+	if !r.cfg.Relay.AllowLogins || username == "" {
+		return
+	}
+	if !r.allowAttempt(m.AuthorID) {
+		r.send(m.ChannelID, tooManyAttempts)
 		return
 	}
 	r.mu.Lock()
@@ -309,8 +315,18 @@ func (r *Relay) publicLogin(m Incoming, username, password string) {
 			logError("send", r.chat.Notify(m.ChannelID, m.AuthorID, text, ttl))
 		})
 	}
+	if !r.cfg.Relay.AllowLogins {
+		notify("Logins are turned off, but I deleted your message in case it held "+
+			"a password. If it did, change that password in game.", 15*time.Second)
+		return
+	}
 	if password == "" {
 		notify("Please only use `login` in DMs with me.", 10*time.Second)
+		return
+	}
+	if !r.allowAttempt(m.AuthorID) {
+		notify("I deleted your message. "+tooManyAttempts+" Your password was not "+
+			"checked, so change it in game if it was correct.", 15*time.Second)
 		return
 	}
 
