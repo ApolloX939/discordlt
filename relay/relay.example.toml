@@ -15,6 +15,10 @@ port = 8080
 channel_id = "123456789012345678"
 # Other channels where commands work. Chat there is not relayed.
 command_channel_ids = []
+# More relay channels, for example on another Discord server (invite the same
+# bot there). Chat is mirrored between all of them and the game. Only status,
+# time and help work in them; logins and commands do not.
+mirror_channel_ids = []
 allow_logins = false
 clean_invites = true
 use_nicknames = true

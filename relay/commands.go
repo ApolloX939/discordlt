@@ -82,6 +82,14 @@ func (r *Relay) HandleMessage(m Incoming) {
 		return
 	}
 	name, args := cutWord(command)
+	if r.isMirror(m.ChannelID) {
+		// Accounts cannot be used from a mirror channel. A posted password is
+		// still removed.
+		switch name {
+		case "cmd", "logout", "whoami", "msg":
+			return
+		}
+	}
 	switch name {
 	case "cmd":
 		r.cmdCommand(m, args)
@@ -101,19 +109,19 @@ func (r *Relay) HandleMessage(m Incoming) {
 		}
 	case "help":
 		if r.commandAllowed(m) {
-			r.send(m.ChannelID, r.help())
+			r.send(m.ChannelID, r.help(m.ChannelID))
 		}
 	}
 }
 
-func (r *Relay) help() string {
+func (r *Relay) help(channelID string) string {
 	p := r.cfg.Bot.CommandPrefix
 	lines := []string{
 		p + "status - Lists connected players and server information.",
 		p + "time - Shows the server time (UTC).",
 		p + "help - Shows this message.",
 	}
-	if r.cfg.Relay.AllowLogins {
+	if r.cfg.Relay.AllowLogins && !r.isMirror(channelID) {
 		lines = append(lines,
 			p+"login <name> <password> - Logs into your game account. Only use this in DMs.",
 			p+"logout - Logs out of your game account.",
@@ -125,7 +133,7 @@ func (r *Relay) help() string {
 }
 
 func (r *Relay) relayChat(m Incoming) {
-	if m.ChannelID != r.cfg.Relay.ChannelID || strings.HasPrefix(m.Content, ignorePrefix) {
+	if !slices.Contains(r.relayChannels(), m.ChannelID) || strings.HasPrefix(m.Content, ignorePrefix) {
 		return
 	}
 	content := strings.ReplaceAll(m.Content, "\n", "/")
@@ -140,28 +148,37 @@ func (r *Relay) relayChat(m Incoming) {
 		author = m.DisplayName
 	}
 
+	// Copy to the other relay channels, even while the game is down. The bot
+	// ignores its own messages, so this cannot loop.
+	for _, channelID := range r.relayChannels() {
+		if channelID != m.ChannelID {
+			r.send(channelID, truncate("<"+author+"@Discord> "+content, messageLimit))
+		}
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.serverUp() {
 		return
 	}
-	r.queued.Messages = append(r.queued.Messages, GameMessage{
-		Author:  author,
-		Content: content,
-		// Set by the relay, never by the sender, so mods can trust it.
-		Account: r.authenticated[m.AuthorID],
-	})
+	message := GameMessage{Author: author, Content: content}
+	// Set by the relay, never by the sender, so mods can trust it.
+	if !r.isMirror(m.ChannelID) {
+		message.Account = r.authenticated[m.AuthorID]
+	}
+	r.queued.Messages = append(r.queued.Messages, message)
 }
 
 // commandAllowed: commands work in DMs, the relay channel and command channels.
 func (r *Relay) commandAllowed(m Incoming) bool {
-	return m.IsDM || m.ChannelID == r.cfg.Relay.ChannelID ||
+	return m.IsDM || slices.Contains(r.relayChannels(), m.ChannelID) ||
 		slices.Contains(r.cfg.Relay.CommandChannelIDs, m.ChannelID)
 }
 
-// replyContext is where the game sends replies; empty means the relay channel.
+// replyContext is where the game sends replies; empty means the relay channel,
+// and every mirror of it, so replies there are addressed once mirrors exist.
 func (r *Relay) replyContext(m Incoming) string {
-	if m.ChannelID == r.cfg.Relay.ChannelID {
+	if m.ChannelID == r.cfg.Relay.ChannelID && len(r.cfg.Relay.MirrorChannelIDs) == 0 {
 		return ""
 	}
 	return m.ChannelID

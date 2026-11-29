@@ -30,10 +30,13 @@ type RelayConfig struct {
 	Port              int      `toml:"port"`
 	ChannelID         string   `toml:"channel_id"`
 	CommandChannelIDs []string `toml:"command_channel_ids"`
-	AllowLogins       bool     `toml:"allow_logins"`
-	CleanInvites      bool     `toml:"clean_invites"`
-	UseNicknames      bool     `toml:"use_nicknames"`
-	SendEvery3s       bool     `toml:"send_every_3s"`
+	// More relay channels, for example on another Discord server. Chat is
+	// mirrored between them and the game; only status, time and help work.
+	MirrorChannelIDs []string `toml:"mirror_channel_ids"`
+	AllowLogins      bool     `toml:"allow_logins"`
+	CleanInvites     bool     `toml:"clean_invites"`
+	UseNicknames     bool     `toml:"use_nicknames"`
+	SendEvery3s      bool     `toml:"send_every_3s"`
 }
 
 // LogConfig enables log forwarding when ChannelID is set.
@@ -106,6 +109,19 @@ func (c Config) validate() error {
 		if !snowflakeRe.MatchString(id) {
 			return fmt.Errorf("[relay] command_channel_ids: %q is not a channel ID", id)
 		}
+	}
+	seen := map[string]bool{c.Relay.ChannelID: true}
+	for _, id := range c.Relay.CommandChannelIDs {
+		seen[id] = true
+	}
+	for _, id := range c.Relay.MirrorChannelIDs {
+		if !snowflakeRe.MatchString(id) {
+			return fmt.Errorf("[relay] mirror_channel_ids: %q is not a channel ID", id)
+		}
+		if seen[id] {
+			return fmt.Errorf("[relay] mirror_channel_ids: %q is already in use", id)
+		}
+		seen[id] = true
 	}
 	if c.Log.ChannelID != "" && !snowflakeRe.MatchString(c.Log.ChannelID) {
 		return errors.New("[log] channel_id must be a Discord channel ID")

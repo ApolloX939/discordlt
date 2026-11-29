@@ -8,6 +8,7 @@ Based on [discordmt](https://github.com/archfan7411/discordmt) by
 
 - Chat relayed both ways
 - Chat starting with `!` stays where it was typed, on both sides
+- Optional mirror channels, such as one on a second Discord server
 - `!status`, `!time`, `!help` from Discord
 - Optional `!login`, `!logout`, `!whoami`, `!msg` and `!cmd` from Discord
 - In-game `/msg` reaches players who are logged in from Discord
@@ -47,6 +48,14 @@ only.
 
 `/time` on its own shows the real time in UTC. With an argument, such as
 `/time 12:00`, it sets the time of day as usual (needs `settime`).
+
+### Mirror channels
+
+`mirror_channel_ids` adds relay channels, for example on another Discord server
+that the same bot has been invited to. Chat is mirrored between all relay
+channels and the game. Only `!status`, `!time` and `!help` work in a mirror
+channel, and messages from it never carry a game account. DMs are not tied to a
+server, so anyone who can DM the bot can still `!login` there.
 
 ## Setup
 

@@ -248,7 +248,9 @@ func (r *Relay) takeBatch() string {
 
 func (r *Relay) flushBatch() {
 	if text := r.takeBatch(); text != "" {
-		logError("send", r.chat.Send(r.cfg.Relay.ChannelID, text))
+		for _, channelID := range r.relayChannels() {
+			logError("send", r.chat.Send(channelID, text))
+		}
 	}
 }
 
@@ -316,12 +318,12 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Relay) fromGame(content, channelID string) {
-	target := r.cfg.Relay.ChannelID
+	targets := r.relayChannels()
 	if channelID != "" {
 		if !snowflakeRe.MatchString(channelID) {
 			return
 		}
-		target = channelID
+		targets = []string{channelID}
 	}
 	for _, part := range split(content, messageLimit) {
 		if channelID == "" && r.cfg.Relay.SendEvery3s {
@@ -330,8 +332,19 @@ func (r *Relay) fromGame(content, channelID string) {
 			r.mu.Unlock()
 			continue
 		}
-		r.send(target, part)
+		for _, target := range targets {
+			r.send(target, part)
+		}
 	}
+}
+
+// relayChannels lists the main relay channel and its mirrors.
+func (r *Relay) relayChannels() []string {
+	return append([]string{r.cfg.Relay.ChannelID}, r.cfg.Relay.MirrorChannelIDs...)
+}
+
+func (r *Relay) isMirror(channelID string) bool {
+	return slices.Contains(r.cfg.Relay.MirrorChannelIDs, channelID)
 }
 
 // accounts must be called with r.mu held.
