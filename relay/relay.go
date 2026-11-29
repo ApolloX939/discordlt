@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -65,10 +67,21 @@ type Poll struct {
 	Commands []GameCommand  `json:"commands,omitempty"`
 	Logins   []LoginRequest `json:"logins,omitempty"`
 	Leaks    []LeakRequest  `json:"leaks,omitempty"`
+	Notices  []Notice       `json:"notices,omitempty"`
+	// Accounts logged in from Discord, so the mod knows whose /msg to relay.
+	Accounts []string `json:"accounts,omitempty"`
+}
+
+// Notice is a line the relay wants shown to one player.
+type Notice struct {
+	Name string `json:"name"`
+	Text string `json:"text"`
 }
 
 type modRequest struct {
 	Type     string `json:"type"`
+	From     string `json:"from"`
+	To       string `json:"to"`
 	Content  string `json:"content"`
 	Context  string `json:"context"`
 	UserID   string `json:"user_id"`
@@ -223,6 +236,11 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		_, err := io.WriteString(w, "Acknowledged")
 		logError("reply to the mod", err)
 		return
+	case "DISCORD_PRIVATE_MESSAGE":
+		r.privateMessage(data.From, data.To, data.Content)
+		_, err := io.WriteString(w, "Acknowledged")
+		logError("reply to the mod", err)
+		return
 	case "DISCORD_LOGIN_RESULT":
 		r.loginResult(data.UserID, data.Username, data.Success)
 	case "DISCORD_LEAK_RESULT":
@@ -232,6 +250,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	reply := r.queued
 	r.queued = Poll{}
+	reply.Accounts = r.accounts()
 	r.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	logError("reply to the mod", json.NewEncoder(w).Encode(reply))
@@ -255,6 +274,45 @@ func (r *Relay) fromGame(content, channelID string) {
 	r.mu.Lock()
 	r.batch = append(r.batch, content)
 	r.mu.Unlock()
+}
+
+// accounts must be called with r.mu held.
+func (r *Relay) accounts() []string {
+	return slices.Compact(slices.Sorted(maps.Values(r.authenticated)))
+}
+
+// privateMessage forwards an in-game /msg to everyone logged in as `to`.
+func (r *Relay) privateMessage(from, to, content string) {
+	if from == "" || to == "" || content == "" {
+		return
+	}
+	r.mu.Lock()
+	var users []string
+	for userID, account := range r.authenticated {
+		if account == to {
+			users = append(users, userID)
+		}
+	}
+	r.mu.Unlock()
+
+	text := truncate("**DM from `"+from+"`** (in game): "+content, messageLimit)
+	r.enqueue(func() {
+		delivered := false
+		for _, userID := range users {
+			err := r.chat.SendDM(userID, text)
+			logError("DM", err)
+			delivered = delivered || err == nil
+		}
+		if delivered {
+			return
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.queued.Notices = append(r.queued.Notices, Notice{
+			Name: from,
+			Text: "Your message to " + to + " could not be delivered on Discord.",
+		})
+	})
 }
 
 func (r *Relay) loginResult(userID, username string, success bool) {

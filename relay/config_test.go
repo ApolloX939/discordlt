@@ -22,7 +22,7 @@ func TestLocalFileOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Address() != "127.0.0.1:9000" || cfg.Bot.Token != "abc" || cfg.Relay.AllowLogins {
+	if cfg.Address() != "0.0.0.0:9000" || cfg.Bot.Token != "abc" || cfg.Relay.AllowLogins {
 		t.Fatalf("got %+v", cfg.Relay)
 	}
 }

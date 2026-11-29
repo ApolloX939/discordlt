@@ -33,6 +33,9 @@ discord = discordlt
 
 local irc_enabled = core.get_modpath("irc") ~= nil
 
+-- Accounts logged in from Discord, as last reported by the relay
+local discord_accounts = {}
+
 --- Calls func(author, content, account) for each message from Discord.
 --- account is the game account the author logged in as, or nil.
 function discordlt.register_on_message(func)
@@ -44,8 +47,13 @@ function discordlt.format_chat_message(name, message)
     return ("<%s@Discord> %s"):format(name, message)
 end
 
+-- Replaced by the tests
+local function transport(request, callback)
+    http.fetch(request, callback)
+end
+
 local function post(data, callback)
-    http.fetch({
+    transport({
         url = url,
         method = "POST",
         data = core.write_json(data),
@@ -95,6 +103,12 @@ local function run_command(request)
     end
     if not core.check_player_privs(request.name, command.privs or {}) then
         return reply("Insufficient privileges.")
+    end
+    -- Mods that filter or block commands get a say, as for in-game commands
+    for _, callback in ipairs(core.registered_on_chatcommands) do
+        if callback(request.name, request.command, request.params or "") == true then
+            return
+        end
     end
 
     -- Forward whatever the command tells this player while it runs
@@ -162,6 +176,13 @@ function handle_response(response)
     if type(data) ~= "table" then
         return
     end
+    discord_accounts = {}
+    for _, account in ipairs(data.accounts or {}) do
+        discord_accounts[account] = true
+    end
+    for _, notice in ipairs(data.notices or {}) do
+        core.chat_send_player(notice.name, notice.text)
+    end
     for _, message in ipairs(data.messages or {}) do
         receive_message(message)
     end
@@ -181,9 +202,55 @@ end
 local function poll()
     post({ type = "DISCORD-REQUEST-DATA" }, function(response)
         core.after(POLL_INTERVAL, poll)
+        if not response.succeeded then
+            discord_accounts = {}
+        end
         handle_response(response)
     end)
 end
+
+-- Also sends /msg to a recipient who is logged in from Discord. Anyone else is
+-- left to the original command, including its "not online" reply.
+local function relay_private_messages()
+    local msg = core.registered_chatcommands.msg
+    if not msg then
+        return
+    end
+    local original = msg.func
+    core.override_chatcommand("msg", {
+        func = function(name, param)
+            local to, message = param:match("^(%S+)%s(.+)$")
+            if not to or not discord_accounts[to] then
+                return original(name, param)
+            end
+            post({
+                type = "DISCORD_PRIVATE_MESSAGE",
+                from = name,
+                to = to,
+                content = plain_text(message),
+            })
+            if core.get_player_by_name(to) then
+                return original(name, param)
+            end
+            core.log("action", "DM from " .. name .. " to " .. to
+                .. " (Discord): " .. message)
+            return true, "Message sent to " .. to .. " on Discord."
+        end,
+    })
+end
+
+-- /time shows the real time in UTC. With an argument it still sets the time of
+-- day, through the built-in command (which checks the settime privilege).
+local builtin_time = core.registered_chatcommands.time.func
+core.override_chatcommand("time", {
+    description = "Show the server time (UTC), or set the time of day",
+    func = function(name, param)
+        if param ~= "" then
+            return builtin_time(name, param)
+        end
+        return true, "Server time: " .. os.date("!%Y-%m-%d %H:%M:%S") .. " UTC"
+    end,
+})
 
 -- Relay server-wide messages to Discord as well
 function core.chat_send_all(message)
@@ -201,8 +268,12 @@ end
 
 -- Registered late so that mods which handle or block chat run first
 core.register_on_mods_loaded(function()
+    relay_private_messages()
     core.register_on_chat_message(function(name, message)
-        discordlt.send(core.format_chat_message(name, message))
+        -- "!" keeps a line in the game only
+        if message:sub(1, 1) ~= "!" then
+            discordlt.send(core.format_chat_message(name, message))
+        end
     end)
 end)
 
@@ -214,3 +285,15 @@ core.after(0, function()
     discordlt.send("*** Server started!")
     poll()
 end)
+
+-- Integration tests, only when the mtt test framework is enabled
+if core.get_modpath("mtt") and rawget(_G, "mtt") and mtt.enabled then
+    assert(loadfile(core.get_modpath(core.get_current_modname()) .. "/mtt.lua"))({
+        handle_response = handle_response,
+        set_transport = function(replacement)
+            local previous = transport
+            transport = replacement
+            return previous
+        end,
+    })
+end

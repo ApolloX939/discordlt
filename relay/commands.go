@@ -64,6 +64,9 @@ func cutWord(s string) (word, rest string) {
 	return s[:i], strings.TrimSpace(s[i:])
 }
 
+// Chat starting with this is never relayed, in either direction.
+const ignorePrefix = "!"
+
 // HandleMessage relays chat to the game and runs bot commands. It only queues
 // work, so it never waits on Discord.
 func (r *Relay) HandleMessage(m Incoming) {
@@ -84,6 +87,12 @@ func (r *Relay) HandleMessage(m Incoming) {
 		r.cmdCommand(m, args)
 	case "login":
 		r.loginCommand(m, args)
+	case "logout":
+		r.logoutCommand(m)
+	case "whoami":
+		r.whoamiCommand(m)
+	case "msg":
+		r.msgCommand(m, args)
 	case "status":
 		r.statusCommand(m)
 	case "time":
@@ -107,13 +116,16 @@ func (r *Relay) help() string {
 	if r.cfg.Relay.AllowLogins {
 		lines = append(lines,
 			p+"login <name> <password> - Logs into your game account. Only use this in DMs.",
+			p+"logout - Logs out of your game account.",
+			p+"whoami - Shows which game account you are logged in as.",
+			p+"msg <player> <message> - Sends a private message. Only use this in DMs.",
 			p+"cmd <command> [args] - Runs an in-game command.")
 	}
 	return "```\n" + strings.Join(lines, "\n") + "\n```"
 }
 
 func (r *Relay) relayChat(m Incoming) {
-	if m.ChannelID != r.cfg.Relay.ChannelID {
+	if m.ChannelID != r.cfg.Relay.ChannelID || strings.HasPrefix(m.Content, ignorePrefix) {
 		return
 	}
 	content := strings.ReplaceAll(m.Content, "\n", "/")
@@ -158,6 +170,32 @@ func (r *Relay) replyContext(m Incoming) string {
 const serverDown = "The server currently appears to be down."
 
 func (r *Relay) cmdCommand(m Incoming, args string) {
+	command, params := cutWord(args)
+	r.runInGame(m, command, strings.ReplaceAll(params, "\n", ""))
+}
+
+// msgCommand is a shortcut for `cmd msg`, kept to DMs so it stays private.
+func (r *Relay) msgCommand(m Incoming, args string) {
+	if !r.cfg.Relay.AllowLogins {
+		return
+	}
+	if !m.IsDM {
+		r.enqueue(func() {
+			logError("send", r.chat.Notify(m.ChannelID, m.AuthorID,
+				"Please only use `msg` in DMs with me.", 10*time.Second))
+		})
+		return
+	}
+	player, message := cutWord(args)
+	if message == "" {
+		r.send(m.ChannelID, "Usage: "+r.cfg.Bot.CommandPrefix+"msg <player> <message>")
+		return
+	}
+	r.runInGame(m, "msg", player+" "+strings.ReplaceAll(message, "\n", " "))
+}
+
+// runInGame queues a command to run as the account the author is logged in as.
+func (r *Relay) runInGame(m Incoming, command, params string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.serverUp() {
@@ -172,14 +210,13 @@ func (r *Relay) cmdCommand(m Incoming, args string) {
 		r.send(m.ChannelID, "Not logged in.")
 		return
 	}
-	command, params := cutWord(args)
 	if command == "" {
 		return
 	}
 	r.queued.Commands = append(r.queued.Commands, GameCommand{
 		Name:    account,
 		Command: command,
-		Params:  strings.ReplaceAll(params, "\n", ""),
+		Params:  params,
 		Context: r.replyContext(m),
 	})
 }
@@ -226,6 +263,39 @@ func (r *Relay) loginCommand(m Incoming, args string) {
 			"attempt has been added to the queue and will be executed as soon as "+
 			"the server returns.")
 	}
+}
+
+func (r *Relay) logoutCommand(m Incoming) {
+	if !r.cfg.Relay.AllowLogins || !r.commandAllowed(m) {
+		return
+	}
+	r.mu.Lock()
+	account, ok := r.authenticated[m.AuthorID]
+	delete(r.authenticated, m.AuthorID)
+	// A login still waiting for the server must not log them back in.
+	r.queued.Logins = slices.DeleteFunc(r.queued.Logins, func(l LoginRequest) bool {
+		return l.UserID == m.AuthorID
+	})
+	r.mu.Unlock()
+	if !ok {
+		r.send(m.ChannelID, "Not logged in.")
+		return
+	}
+	r.send(m.ChannelID, "Logged out of `"+account+"`.")
+}
+
+func (r *Relay) whoamiCommand(m Incoming) {
+	if !r.cfg.Relay.AllowLogins || !r.commandAllowed(m) {
+		return
+	}
+	r.mu.Lock()
+	account, ok := r.authenticated[m.AuthorID]
+	r.mu.Unlock()
+	if !ok {
+		r.send(m.ChannelID, "Not logged in.")
+		return
+	}
+	r.send(m.ChannelID, "Logged in as `"+account+"`.")
 }
 
 // publicLogin handles a password posted where others can read it.

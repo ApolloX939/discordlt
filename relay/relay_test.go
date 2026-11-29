@@ -293,3 +293,83 @@ func TestHTTPEdges(t *testing.T) {
 		}
 	}
 }
+
+func TestIgnorePrefixWithOtherCommandPrefix(t *testing.T) {
+	r, _ := newTestRelay()
+	r.cfg.Bot.CommandPrefix = "?"
+	poll(t, r)
+	r.HandleMessage(message(mainChannel, "!not for the game"))
+	if p := poll(t, r); len(p.Messages) != 0 {
+		t.Fatalf("got %+v", p.Messages)
+	}
+}
+
+func TestLogoutAndWhoami(t *testing.T) {
+	r, chat := newTestRelay()
+	say := func(text, want string) {
+		t.Helper()
+		r.HandleMessage(dm(text))
+		drain(r)
+		if got := chat.log[len(chat.log)-1].text; got != want {
+			t.Fatalf("%s: got %q", text, got)
+		}
+	}
+	say("!whoami", "Not logged in.")
+	login(t, r)
+	say("!whoami", "Logged in as `alex`.")
+	if p := poll(t, r); fmt.Sprint(p.Accounts) != "[alex]" {
+		t.Fatalf("got %v", p.Accounts)
+	}
+	say("!logout", "Logged out of `alex`.")
+	say("!logout", "Not logged in.")
+	if p := poll(t, r); len(p.Accounts) != 0 {
+		t.Fatalf("got %v", p.Accounts)
+	}
+}
+
+func TestLogoutCancelsQueuedLogin(t *testing.T) {
+	r, _ := newTestRelay()
+	r.HandleMessage(dm("!login alex secret"))
+	r.HandleMessage(dm("!logout"))
+	if p := poll(t, r); len(p.Logins) != 0 {
+		t.Fatalf("got %+v", p.Logins)
+	}
+}
+
+func TestMsgCommand(t *testing.T) {
+	r, chat := newTestRelay()
+	poll(t, r)
+	login(t, r)
+	r.HandleMessage(message(mainChannel, "!msg sam in public"))
+	r.HandleMessage(dm("!msg sam"))
+	r.HandleMessage(dm("!msg sam hello  there\nfriend"))
+	p := poll(t, r)
+	want := GameCommand{"alex", "msg", "sam hello  there friend", "300"}
+	if len(p.Commands) != 1 || p.Commands[0] != want {
+		t.Fatalf("got %+v", p.Commands)
+	}
+	last := chat.log[len(chat.log)-1]
+	if last.text != "Usage: !msg <player> <message>" {
+		t.Fatalf("got %+v", chat.log)
+	}
+}
+
+func TestPrivateMessageFromGame(t *testing.T) {
+	r, chat := newTestRelay()
+	login(t, r)
+	send := `{"type":"DISCORD_PRIVATE_MESSAGE","from":"sam","to":"alex","content":"psst"}`
+	post(t, r, send)
+	last := chat.log[len(chat.log)-1]
+	if last.kind != "dm" || last.user != userID || !strings.HasSuffix(last.text, "psst") {
+		t.Fatalf("got %+v", last)
+	}
+	if p := poll(t, r); len(p.Notices) != 0 {
+		t.Fatalf("got %+v", p.Notices)
+	}
+
+	chat.dmErr = errors.New("blocked")
+	post(t, r, send)
+	if p := poll(t, r); len(p.Notices) != 1 || p.Notices[0].Name != "sam" {
+		t.Fatalf("got %+v", p.Notices)
+	}
+}

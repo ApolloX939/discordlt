@@ -7,8 +7,11 @@ Based on [discordmt](https://github.com/archfan7411/discordmt) by
 **archfan7411** (MIT), with fixes by its contributors. Thank you.
 
 - Chat relayed both ways
+- Chat starting with `!` stays where it was typed, on both sides
 - `!status`, `!time`, `!help` from Discord
-- Optional `!login` and `!cmd` to run in-game commands from Discord
+- Optional `!login`, `!logout`, `!whoami`, `!msg` and `!cmd` from Discord
+- In-game `/msg` reaches players who are logged in from Discord
+- In-game `/time` shows the server time in UTC, and still sets the time of day
 - A password posted in a public channel is deleted and, if correct, reset
 - Optional forwarding of `debug.txt` entries to a channel
 - A [small API](API.md) for other mods
@@ -17,7 +20,22 @@ Based on [discordmt](https://github.com/archfan7411/discordmt) by
 
 The mod polls the relay over HTTP every 0.2s. The relay never connects to the
 game; it connects out to Discord. The HTTP endpoint has **no authentication**,
-so only the game server may be able to reach it. Never publish the port.
+so only the game server may be able to reach it. Never publish the port. The
+relay listens on `0.0.0.0` by default, which suits a private Docker network.
+When running it directly on a machine others can reach, set
+`host = "127.0.0.1"`.
+
+### Private messages
+
+While someone is logged in with `!login`, a `/msg` to their account is sent to
+them as a Discord DM (and in game too if they are online). Anyone else gets the
+normal `/msg` behavior. `!msg <player> <message>` sends one from Discord, in DMs
+only.
+
+### `/time`
+
+`/time` on its own shows the real time in UTC. With an argument, such as
+`/time 12:00`, it sets the time of day as usual (needs `settime`).
 
 ## Setup
 
@@ -54,8 +72,7 @@ services:
         restart: unless-stopped
 ```
 
-On a Docker network set `host = "0.0.0.0"` in `relay.toml` and
-`discordlt.host = discord_relay` in `minetest.conf`.
+On a Docker network set `discordlt.host = discord_relay` in `minetest.conf`.
 
 ## Coming from discordmt
 
@@ -63,6 +80,7 @@ On a Docker network set `host = "0.0.0.0"` in `relay.toml` and
 - Change `optional_depends = discordmt` to `discordlt` in mods that use it.
 - Replace `discordmt` with `discordlt` in `secure.http_mods` /
   `secure.trusted_mods` (this mod only needs `http_mods`).
+- `server_time` is no longer needed: `/time` is built in.
 - Old `discord.host`, `discord.port` and `discord.text_color` settings still work.
 - Convert `relay.conf` to TOML:
 
@@ -80,10 +98,20 @@ kept as written.
 
 ## Development
 
+Relay:
+
 ```sh
 cd relay
 go vet ./...
 go test -race ./...
+```
+
+Mod, inside a real Luanti server using
+[mtt](https://github.com/BuckarooBanzay/mtt):
+
+```sh
+docker build -f test/Dockerfile -t discordlt-mtt .
+docker run --rm discordlt-mtt
 ```
 
 ## License

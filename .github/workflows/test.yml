@@ -27,3 +27,12 @@ jobs:
         run: go test -race ./...
       - name: Build
         run: go build ./...
+
+  mod:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build test server
+        run: docker build -f test/Dockerfile -t discordlt-mtt .
+      - name: Run mtt tests
+        run: docker run --rm discordlt-mtt

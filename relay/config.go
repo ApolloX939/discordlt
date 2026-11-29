@@ -50,7 +50,7 @@ func defaultConfig() Config {
 	return Config{
 		Bot: BotConfig{CommandPrefix: "!"},
 		Relay: RelayConfig{
-			Host:         "127.0.0.1",
+			Host:         "0.0.0.0",
 			Port:         8080,
 			CleanInvites: true,
 			UseNicknames: true,

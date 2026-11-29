@@ -7,9 +7,10 @@
 command_prefix = "!"
 
 [relay]
-# "127.0.0.1" when the relay shares a machine with Luanti. Use "0.0.0.0" only
-# on a private network (such as a Docker network): there is no authentication.
-host = "127.0.0.1"
+# There is no authentication, so nothing but the game server may reach the port.
+# "0.0.0.0" suits a private Docker network. If the relay runs directly on a
+# machine with a public address, use "127.0.0.1".
+host = "0.0.0.0"
 port = 8080
 channel_id = "123456789012345678"
 # Other channels where commands work. Chat there is not relayed.
