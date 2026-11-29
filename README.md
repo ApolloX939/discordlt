@@ -63,6 +63,7 @@ server, so anyone who can DM the bot can still `!login` there.
    [Discord Developer Portal](https://discord.com/developers/applications), add a
    bot, and enable its **Message Content Intent**. The bot needs *Manage
    Messages* to delete passwords posted publicly.
+1b. Invite the bot to the server: https://discord.com/oauth2/authorize?scope=bot&permissions=0&client_id=<APPLICATION-ID>
 2. In `relay/` (or any directory you pass with `-config-dir`), copy
    `relay.example.toml` to `relay.toml` and put the token in `relay.local.toml`:
 
@@ -115,6 +116,11 @@ On a Docker network set `discordlt.host = discord_relay` in `minetest.conf`.
 `exclude` patterns use [Go regular expressions](https://pkg.go.dev/regexp/syntax),
 which have no lookahead or backreferences. Use single quotes so backslashes are
 kept as written.
+
+## Reference Links
+
+- [discordmt@formums](https://forum.luanti.org/viewtopic.php?t=23166)
+- [Creating a discord bod & getting a token](https://github.com/reactiflux/discord-irc/wiki/Creating-a-discord-bot-&-getting-a-token) by reactiflux
 
 ## Development
 
